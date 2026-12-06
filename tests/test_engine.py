@@ -10,6 +10,7 @@ from app.numa_engine import (
     ConflictError,
     NumaDrillEngine,
     NotFoundError,
+    ResetPlanStale,
     ValidationError,
     STATUS_ADMITTED,
     STATUS_FAILED,
@@ -188,6 +189,159 @@ class EngineDrillTests(unittest.TestCase):
         self.assertEqual(free(e, 1)["vf"], 1)
         with self.assertRaises(ValidationError):
             e.reset([{"cores": 1}, {"cores": 1}, {"cores": 1}])
+
+    # --------------------------------------------- 手动重置：列出清单 → 确认
+    def test_prepare_reset_lists_targets_without_changing_state(self):
+        e = self.engine
+        o1 = e.submit_order(2, 2, 1, hold_receipt=True)          # 待回执
+        o2 = e.submit_order(1, 0, 0)                              # 已准入
+        o3 = e.submit_order(2, 2, 0)                              # 失败
+        self.assertEqual(o1["status"], STATUS_WAITING)
+        self.assertEqual(o2["status"], STATUS_ADMITTED)
+        self.assertEqual(o3["status"], STATUS_FAILED)
+        before = e.snapshot()
+
+        plan = e.prepare_reset(None)                              # 样例配置
+        self.assertEqual([o["id"] for o in plan["waiting_orders"]], ["O1"])
+        self.assertEqual([o["id"] for o in plan["admitted_orders"]], ["O2"])
+        self.assertEqual(plan["terminal_other_count"], 1)
+        self.assertEqual(plan["target_config"], [
+            {"index": 0, "cores": 2, "hugepages": 2, "vf": 1},
+            {"index": 1, "cores": 2, "hugepages": 0, "vf": 0},
+        ])
+        waiting = plan["waiting_orders"][0]
+        self.assertEqual(waiting["zone"], 0)
+        self.assertEqual(waiting["receipt_status"], RECEIPT_HELD)
+        self.assertEqual(waiting["receipt_status_text"], "扣住中")
+
+        after = e.snapshot()
+        self.assertEqual(after["reset_count"], before["reset_count"])
+        self.assertEqual([o["id"] for o in after["orders"]],
+                         [o["id"] for o in before["orders"]])
+        self.assertEqual(after["zones"], before["zones"])
+        self.assertEqual(len(after["ledger"]), len(before["ledger"]))
+
+    def test_confirm_reset_applies_selected_config(self):
+        e = self.engine
+        e.submit_order(2, 2, 1, hold_receipt=True)
+        plan = e.prepare_reset([
+            {"cores": 4, "hugepages": 4, "vf": 0},
+            {"cores": 4, "hugepages": 0, "vf": 2},
+        ])
+        state, applied, added = e.confirm_reset(plan["plan_id"])
+        self.assertEqual(added, [])
+        self.assertEqual(applied["plan_id"], plan["plan_id"])
+        self.assertEqual(state["config"][0]["hugepages"], 4)
+        self.assertEqual(state["config"][1]["vf"], 2)
+        self.assertEqual(state["orders"], [])
+        self.assertEqual(state["receipts"], [])
+        self.assertEqual(state["reset_count"], 2)
+        self.assertEqual(e.ledger[-1]["action"], "node_reset")
+        self.assertIn("值班员确认", e.ledger[-1]["detail"])
+
+    def test_waiting_order_admitted_between_list_and_confirm_stales_plan(self):
+        e = self.engine
+        o1 = e.submit_order(2, 2, 1, hold_receipt=True)
+        plan = e.prepare_reset(None)
+        # 确认期间另一窗口放行回执：待回执 → 已准入
+        e.resolve_receipt(o1["receipt_id"], "release")
+        before = e.snapshot()
+        with self.assertRaises(ResetPlanStale) as ctx:
+            e.confirm_reset(plan["plan_id"])
+        fresh = ctx.exception.plan
+        self.assertEqual(fresh["plan_id"], "P2")
+        self.assertEqual([o["id"] for o in fresh["waiting_orders"]], [])
+        self.assertEqual([o["id"] for o in fresh["admitted_orders"]], ["O1"])
+        # 订单/回执/库存/台账均未改动，旧清单已作废
+        self.assertEqual(e.snapshot()["orders"], before["orders"])
+        self.assertEqual(e.snapshot()["zones"], before["zones"])
+        self.assertEqual(len(e.snapshot()["ledger"]), len(before["ledger"]))
+        with self.assertRaises(NotFoundError):
+            e.confirm_reset(plan["plan_id"])
+        # 按新清单确认才生效
+        state, applied, _ = e.confirm_reset(fresh["plan_id"])
+        self.assertEqual(state["orders"], [])
+
+    def test_new_order_holding_resources_between_list_and_confirm_stales_plan(self):
+        e = self.engine
+        plan = e.prepare_reset(None)
+        new_order = e.submit_order(2, 2, 1, hold_receipt=True)   # 待回执并占资源
+        before = e.snapshot()
+        with self.assertRaises(ResetPlanStale) as ctx:
+            e.confirm_reset(plan["plan_id"])
+        fresh = ctx.exception.plan
+        msg = str(ctx.exception)
+        self.assertIn("新增了占用资源的申请", msg)
+        self.assertIn(new_order["id"], msg)
+        self.assertEqual([o["id"] for o in fresh["waiting_orders"]], [new_order["id"]])
+        self.assertEqual(len(e.snapshot()["orders"]), len(before["orders"]))
+
+    def test_new_admitted_order_between_list_and_confirm_stales_plan(self):
+        e = self.engine
+        plan = e.prepare_reset(None)
+        e.submit_order(1, 0, 0)                                   # 立即准入
+        with self.assertRaises(ResetPlanStale):
+            e.confirm_reset(plan["plan_id"])
+
+    def test_failed_order_without_resources_can_keep_confirmation(self):
+        e = self.engine
+        e.submit_order(2, 2, 1, hold_receipt=True)
+        plan = e.prepare_reset(None)
+        failed = e.submit_order(2, 2, 0)                          # 单区不够，未占资源
+        self.assertEqual(failed["status"], STATUS_FAILED)
+        state, applied, added = e.confirm_reset(plan["plan_id"])
+        self.assertEqual(added, [failed["id"]])
+        self.assertEqual(applied["plan_id"], plan["plan_id"])
+        self.assertEqual(state["orders"], [])
+
+    def test_other_window_receipt_reject_between_list_and_confirm_is_preserved(self):
+        e = self.engine
+        o1 = e.submit_order(2, 2, 1, hold_receipt=True)
+        plan = e.prepare_reset(None)
+        e.resolve_receipt(o1["receipt_id"], "reject")             # 回执被拒，资源归还
+        with self.assertRaises(ResetPlanStale):
+            e.confirm_reset(plan["plan_id"])
+        snap = e.snapshot()
+        self.assertEqual(snap["orders"][0]["status"], STATUS_RECEIPT_REJECTED)
+        self.assertEqual(free(e, 0), {"cores": 2, "hugepages": 2, "vf": 1})
+
+    def test_new_round_with_same_capacity_still_requires_confirmation(self):
+        e = self.engine
+        plan = e.prepare_reset(None)
+        e.reset(None)                                             # 自动演练切到新一轮
+        with self.assertRaises(ResetPlanStale) as ctx:
+            e.confirm_reset(plan["plan_id"])
+        self.assertIn("新一轮", str(ctx.exception))
+        state, applied, _ = e.confirm_reset(ctx.exception.plan["plan_id"])
+        self.assertEqual(state["orders"], [])
+        self.assertEqual(state["reset_count"], 3)
+
+    def test_cancel_and_unknown_plan(self):
+        e = self.engine
+        plan = e.prepare_reset(None)
+        before = e.snapshot()
+        with self.assertRaises(NotFoundError):
+            e.confirm_reset("P999")
+        e.cancel_reset(plan["plan_id"])
+        with self.assertRaises(NotFoundError):
+            e.confirm_reset(plan["plan_id"])
+        self.assertEqual(e.snapshot()["reset_count"], before["reset_count"])
+
+    def test_prepare_reset_rejects_invalid_config_without_creating_plan(self):
+        e = self.engine
+        with self.assertRaises(ValidationError):
+            e.prepare_reset([{"cores": 1}])
+        self.assertEqual(len(e._pending_resets), 0)
+
+    def test_confirming_one_plan_keeps_other_windows_plans_and_stales_them(self):
+        e = self.engine
+        p1 = e.prepare_reset(None)
+        p2 = e.prepare_reset(None)                    # 另一个窗口也列了清单
+        state, applied, _ = e.confirm_reset(p1["plan_id"])
+        self.assertEqual(applied["plan_id"], p1["plan_id"])
+        with self.assertRaises(ResetPlanStale) as ctx:
+            e.confirm_reset(p2["plan_id"])           # 409 而非 404
+        self.assertIn("新一轮", str(ctx.exception))
 
     # --------------------------------------------- 并发抢占不变量
     def test_concurrent_submissions_never_double_allocate(self):

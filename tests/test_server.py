@@ -89,6 +89,73 @@ class ServerApiTests(unittest.TestCase):
         bad = self.client.post("/api/reset", json={"zones": [{"cores": 1}]})
         self.assertEqual(bad.status_code, 400)
 
+    # ------------------------------------- 手动重置：列出清单 → 确认（HTTP）
+    def test_manual_reset_requires_confirmation(self):
+        r = self.post_json("/api/orders", {
+            "cores": 2, "hugepages": 2, "vf": True, "hold_receipt": True})
+        o1 = r.get_json()["order"]
+        self.post_json("/api/orders", {"cores": 1, "hugepages": 0, "vf": False})
+        state_before = self.client.get("/api/state").get_json()
+
+        prep = self.client.post("/api/resets", json={})
+        self.assertEqual(prep.status_code, 200)
+        plan = prep.get_json()["plan"]
+        self.assertEqual([o["id"] for o in plan["waiting_orders"]], [o1["id"]])
+        self.assertTrue(plan["admitted_orders"])
+        self.assertEqual(plan["target_config"][0]["hugepages"], 2)
+        # 列出清单不改动节点
+        state_after = self.client.get("/api/state").get_json()
+        self.assertEqual(len(state_after["orders"]), len(state_before["orders"]))
+        self.assertEqual(state_after["reset_count"], state_before["reset_count"])
+
+        confirm = self.client.post(f"/api/resets/{plan['plan_id']}/confirm", json={})
+        self.assertEqual(confirm.status_code, 200)
+        body = confirm.get_json()
+        self.assertEqual(body["state"]["orders"], [])
+        self.assertEqual(body["state"]["reset_count"], state_before["reset_count"] + 1)
+        self.assertEqual(body["state"]["config"][0]["cores"], 2)
+
+    def test_manual_reset_custom_config_lists_target_and_applies(self):
+        prep = self.client.post("/api/resets", json={"zones": [
+            {"cores": 4, "hugepages": 8, "vf": 1},
+            {"cores": 4, "hugepages": 0, "vf": 0},
+        ]})
+        self.assertEqual(prep.status_code, 200)
+        plan = prep.get_json()["plan"]
+        self.assertEqual(plan["target_config"][0]["hugepages"], 8)
+        confirm = self.client.post(f"/api/resets/{plan['plan_id']}/confirm", json={})
+        self.assertEqual(confirm.status_code, 200)
+        self.assertEqual(confirm.get_json()["state"]["config"][1]["vf"], 0)
+
+    def test_manual_reset_confirmation_conflicts_when_plan_stale(self):
+        prep = self.client.post("/api/resets", json={}).get_json()["plan"]
+        # 确认期间另一窗口提交扣住回执的申请
+        o = self.post_json("/api/orders", {
+            "cores": 2, "hugepages": 2, "vf": True, "hold_receipt": True}).get_json()["order"]
+        before = self.client.get("/api/state").get_json()
+        confirm = self.client.post(f"/api/resets/{prep['plan_id']}/confirm", json={})
+        self.assertEqual(confirm.status_code, 409)
+        body = confirm.get_json()
+        self.assertTrue(body["stale"])
+        self.assertEqual(body["plan"]["plan_id"], "P2")
+        self.assertEqual([x["id"] for x in body["plan"]["waiting_orders"]], [o["id"]])
+        self.assertEqual(len(body["state"]["orders"]), len(before["orders"]))
+        # 旧清单不能再确认；新清单可确认
+        again = self.client.post(f"/api/resets/{prep['plan_id']}/confirm", json={})
+        self.assertEqual(again.status_code, 404)
+        ok = self.client.post(f"/api/resets/{body['plan']['plan_id']}/confirm", json={})
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.get_json()["state"]["orders"], [])
+
+    def test_manual_reset_invalid_config_and_cancel(self):
+        bad = self.client.post("/api/resets", json={"zones": [{"cores": 1}]})
+        self.assertEqual(bad.status_code, 400)
+        plan = self.client.post("/api/resets", json={}).get_json()["plan"]
+        cancel = self.client.post(f"/api/resets/{plan['plan_id']}/cancel", json={})
+        self.assertEqual(cancel.status_code, 200)
+        self.assertEqual(
+            self.client.post(f"/api/resets/{plan['plan_id']}/confirm", json={}).status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

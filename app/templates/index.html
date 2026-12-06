@@ -18,7 +18,7 @@
     <div class="top-actions">
       <span id="poll-dot" class="poll-dot" title="每秒轮询状态"></span>
       <span id="server-time">--:--:--</span>
-      <button id="btn-reset" class="btn btn-ghost" type="button">重置为样例节点</button>
+      <button id="btn-reset" class="btn btn-ghost" type="button" title="先列出将被清空的订单，确认后才重置">重置为样例节点</button>
     </div>
   </header>
 
@@ -88,10 +88,34 @@
       </div>
 
       <div class="card">
-        <h2>节点库存配置（应用后重置）</h2>
+        <h2>节点库存配置（列出清单后确认重置）</h2>
         <div class="config-grid" id="config-grid"></div>
-        <button id="btn-apply-config" class="btn btn-ghost btn-block" type="button">应用配置并重置</button>
+        <button id="btn-apply-config" class="btn btn-ghost btn-block" type="button">应用配置并列出待重置清单</button>
         <p class="hint">样例默认：NUMA0 = 2 核 / 2 大页 / 1 VF；NUMA1 = 2 核 / 0 大页 / 0 VF。即全节点仅 2 个大页、1 个 VF，且都在同一区（NUMA0）。</p>
+
+        <div id="reset-plan" class="reset-plan" hidden>
+          <div id="reset-plan-warning" class="reset-plan-warning" hidden></div>
+          <div class="reset-plan-head">
+            <strong id="reset-plan-title">待确认重置清单</strong>
+            <span class="muted" id="reset-plan-note"></span>
+          </div>
+          <div class="reset-plan-target"><span>目标配置</span><code id="reset-plan-target"></code></div>
+          <div class="reset-plan-counts" id="reset-plan-counts"></div>
+          <div class="reset-plan-lists">
+            <section>
+              <h3>待回执单（确认后清空）</h3>
+              <ul id="reset-plan-waiting"></ul>
+            </section>
+            <section>
+              <h3>已准入单（确认后清空）</h3>
+              <ul id="reset-plan-admitted"></ul>
+            </section>
+          </div>
+          <div class="reset-plan-actions">
+            <button id="btn-confirm-reset" class="btn btn-danger" type="button" data-plan-action="confirm">确认重置（清空以上订单）</button>
+            <button class="btn btn-ghost" type="button" data-plan-action="cancel">取消</button>
+          </div>
+        </div>
       </div>
 
       <div class="card">

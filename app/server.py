@@ -4,7 +4,10 @@
   GET  /                        演练网页
   GET  /api/health              健康检查（Docker healthcheck 用）
   GET  /api/state               全量状态：两区余量/资源 owner、订单、回执、台账
-  POST /api/reset               重置为样例节点；可带 {"zones": [...]} 自定义两区配置
+  POST /api/reset               立即重置为样例节点（自动化演练 / 命令行用；可带 {"zones": [...]}）
+  POST /api/resets              手动重置第 1 步：按目标配置列出待清订单，返回待确认清单
+  POST /api/resets/<id>/confirm 手动重置第 2 步：值班员确认后生效；清单过期则 409 + 新清单
+  POST /api/resets/<id>/cancel  取消待确认清单（不改动节点）
   POST /api/orders              提交 Pod 申请 {cores, hugepages, vf, policy, hold_receipt}
   POST /api/receipts/<rid>/release   放行扣住的回执
   POST /api/receipts/<rid>/reject     拒绝扣住的回执
@@ -23,6 +26,7 @@ from .numa_engine import (
     ConflictError,
     NotFoundError,
     NumaDrillEngine,
+    ResetPlanStale,
     ValidationError,
 )
 
@@ -58,6 +62,50 @@ def reset_node():
     except ValidationError as exc:
         return jsonify(ok=False, error=str(exc)), 400
     return jsonify(ok=True, state=engine.snapshot())
+
+
+def _reset_target_config(data):
+    """从手动重置请求体解析目标配置（None=样例配置）。"""
+    if isinstance(data, dict):
+        return data.get("zones")
+    if isinstance(data, list):
+        return data
+    return None
+
+
+@app.post("/api/resets")
+def prepare_reset():
+    """手动重置第 1 步：列出目标配置与将被清掉的待回执单、已准入单。"""
+    data = request.get_json(silent=True)
+    try:
+        plan = engine.prepare_reset(_reset_target_config(data))
+    except ValidationError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+    return jsonify(ok=True, plan=plan, state=engine.snapshot())
+
+
+@app.post("/api/resets/<plan_id>/confirm")
+def confirm_reset(plan_id: str):
+    """手动重置第 2 步：确认后按清单配置重置；清单过期则 409 并返回新清单。"""
+    try:
+        state, plan, failed_added = engine.confirm_reset(plan_id)
+    except NotFoundError as exc:
+        return jsonify(ok=False, error=str(exc)), 404
+    except ResetPlanStale as exc:
+        return jsonify(
+            ok=False, error=str(exc), stale=True,
+            plan=exc.plan, state=engine.snapshot(),
+        ), 409
+    return jsonify(ok=True, state=state, plan=plan, failed_orders_added=failed_added)
+
+
+@app.post("/api/resets/<plan_id>/cancel")
+def cancel_reset(plan_id: str):
+    try:
+        engine.cancel_reset(plan_id)
+    except NotFoundError as exc:
+        return jsonify(ok=False, error=str(exc)), 404
+    return jsonify(ok=True)
 
 
 @app.post("/api/orders")

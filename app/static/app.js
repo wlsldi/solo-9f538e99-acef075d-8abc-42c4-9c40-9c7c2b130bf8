@@ -61,7 +61,10 @@ async function apiPost(path, body) {
   });
   const data = await resp.json().catch(() => null);
   if (!resp.ok || (data && data.ok === false)) {
-    throw new Error(data?.error || `HTTP ${resp.status}`);
+    const err = new Error(data?.error || `HTTP ${resp.status}`);
+    err.status = resp.status;
+    err.body = data;
+    throw err;
   }
   return data;
 }
@@ -320,17 +323,132 @@ $$(".btn-preset").forEach((btn) => {
   });
 });
 
-$("#btn-reset").addEventListener("click", async () => {
-  if (!window.confirm("重置将清空全部申请、回执与台账，并恢复样例节点（两区各 2 核；NUMA0 有 2 大页、1 VF）。确定？")) return;
+/* ------------------------------------------------ 手动重置：列出清单 → 确认 */
+let pendingReset = null;   // 当前待值班员确认的重置清单（服务端登记，本窗口只保存展示）
+
+function resetTargetText(config) {
+  return config
+    .map((z) => `NUMA${z.index}：${z.cores} 核 / ${z.hugepages} 大页 / ${z.vf} VF`)
+    .join("；");
+}
+
+function resetOrderLine(o) {
+  const demand = `核×${o.demand.cores} / 大页×${o.demand.hugepages} / ${o.demand.vf ? "VF×1" : "无 VF"}`;
+  const zone = o.zone === null ? "—" : `NUMA${o.zone}`;
+  const receipt = o.receipt_id
+    ? `${o.receipt_id}（${o.receipt_status_text || o.receipt_status}）`
+    : "无回执";
+  return `${o.id}：${o.status_text}，分配区 ${zone}，回执 ${receipt}，需求 ${demand}`;
+}
+
+/* 把服务端返回的清单渲染到确认面板（新清单覆盖旧清单）。 */
+function showResetPlan(plan, { staleNote = "" } = {}) {
+  pendingReset = plan;
+  const panel = $("#reset-plan");
+  const target = plan.target_config || [];
+  $("#reset-plan-title").textContent = staleNote
+    ? `清单已按最新状态刷新（${plan.plan_id}），请再次核对`
+    : `待确认重置清单 ${plan.plan_id}`;
+  $("#reset-plan-note").textContent = staleNote
+    ? staleNote
+    : "确认前不会改动任何订单、回执、库存或台账；其他窗口仍可提交申请、处理回执。";
+  $("#reset-plan-target").textContent = resetTargetText(target);
+  $("#reset-plan-counts").textContent =
+    `将清空：待回执单 ${plan.waiting_orders.length} 个、已准入单 ${plan.admitted_orders.length} 个、`
+    + `其他已办结单 ${plan.terminal_other_count} 个；回执 ${plan.receipt_count_cleared} 张；台账全部清空。`;
+
+  const waitingBox = $("#reset-plan-waiting");
+  waitingBox.innerHTML = plan.waiting_orders.length
+    ? plan.waiting_orders.map((o) => `<li>${esc(resetOrderLine(o))}</li>`).join("")
+    : `<li class="muted">无（当前没有等待回执的申请）</li>`;
+  const admittedBox = $("#reset-plan-admitted");
+  admittedBox.innerHTML = plan.admitted_orders.length
+    ? plan.admitted_orders.map((o) => `<li>${esc(resetOrderLine(o))}</li>`).join("")
+    : `<li class="muted">无（当前没有已准入的申请）</li>`;
+
+  panel.hidden = false;
+  if (typeof panel.scrollIntoView === "function") {
+    panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+}
+
+function hideResetPlan() {
+  pendingReset = null;
+  $("#reset-plan").hidden = true;
+}
+
+function markResetStale(message) {
+  $("#reset-plan-warning").hidden = false;
+  $("#reset-plan-warning").textContent = message;
+}
+function clearResetWarning() {
+  $("#reset-plan-warning").hidden = true;
+  $("#reset-plan-warning").textContent = "";
+}
+
+/* 第 1 步：向服务端登记一份清单并展示（不改变任何状态）。 */
+async function requestResetPlan(zones, label) {
+  clearResetWarning();
   try {
-    const data = await apiPost("/api/reset", {});
+    const data = await apiPost("/api/resets", zones ? { zones } : {});
+    if (data.state) { state = data.state; renderAll(state); }
+    showResetPlan(data.plan);
+    toast(`已列出重置清单（${label}），请核对后确认`, "info");
+    return data.plan;
+  } catch (err) {
+    toast(`无法列出重置清单：${err.message}`, "err");
+    hideResetPlan();
+    return null;
+  }
+}
+
+/* 第 2 步：值班员确认。清单过期（409）时展示服务端按最新状态重列的清单。 */
+async function confirmResetPlan() {
+  if (!pendingReset) return;
+  clearResetWarning();
+  const btn = $("#btn-confirm-reset");
+  btn.disabled = true;
+  try {
+    const data = await apiPost(`/api/resets/${encodeURIComponent(pendingReset.plan_id)}/confirm`, {});
     state = data.state;
     renderConfig(state);
     renderAll(state);
-    toast("节点已重置为样例配置", "ok");
+    hideResetPlan();
+    const extra = data.failed_orders_added?.length
+      ? `（期间新增的未占用失败单 ${data.failed_orders_added.join("、")} 已一并清空）`
+      : "";
+    toast(`已按选定配置重置节点${extra}`, "ok");
   } catch (err) {
-    toast(`重置失败：${err.message}`, "err");
+    if (err.status === 409 && err.body?.plan) {
+      // 清单过期：服务端保留了全部订单/回执/库存/台账，并按最新状态重列清单。
+      if (err.body.state) { state = err.body.state; renderAll(state); }
+      markResetStale(err.message);
+      showResetPlan(err.body.plan, { staleNote: "清单已过期，已按最新状态重新列出。" });
+      toast("清单已过期：当前状态均未改动，请重新核对后再确认", "err");
+      return;
+    }
+    if (err.status === 404) hideResetPlan();
+    toast(`确认重置失败：${err.message}`, "err");
+  } finally {
+    btn.disabled = false;
   }
+}
+
+async function cancelResetPlan() {
+  if (!pendingReset) { hideResetPlan(); return; }
+  const planId = pendingReset.plan_id;
+  hideResetPlan();
+  clearResetWarning();
+  try {
+    await apiPost(`/api/resets/${encodeURIComponent(planId)}/cancel`, {});
+    toast("已取消重置，节点状态未改动", "info");
+  } catch {
+    // 清单可能已随另一窗口的确认而生效/失效，静默即可。
+  }
+}
+
+$("#btn-reset").addEventListener("click", async () => {
+  await requestResetPlan(null, "样例配置");
 });
 
 $("#btn-apply-config").addEventListener("click", async () => {
@@ -338,15 +456,14 @@ $("#btn-apply-config").addEventListener("click", async () => {
     const get = (k) => Number($(`input[data-z="${z}"][data-k="${k}"]`).value);
     return { cores: get("cores"), hugepages: get("hugepages"), vf: get("vf") };
   });
-  try {
-    const data = await apiPost("/api/reset", { zones });
-    state = data.state;
-    renderConfig(state);
-    renderAll(state);
-    toast("已按自定义配置重置节点", "ok");
-  } catch (err) {
-    toast(`配置无效：${err.message}`, "err");
-  }
+  await requestResetPlan(zones, "自定义配置");
+});
+
+$("#reset-plan").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-plan-action]");
+  if (!btn || btn.disabled) return;
+  if (btn.dataset.planAction === "confirm") confirmResetPlan();
+  else if (btn.dataset.planAction === "cancel") cancelResetPlan();
 });
 
 /* 订单表里的 放行/拒绝 按钮（事件委托，轮询重渲染不丢监听） */

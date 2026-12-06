@@ -10,6 +10,8 @@
                         → 核对两单终态、各区余量、VF 领还台账；
   补充场景 C：总量够（4 核）但单区不够（每区 2 核）的 3 核申请；
   补充场景 D：after_receipt 策略对照（回执等待期不占核/大页，O2 抢先准入后 O1 放行失败回滚 VF）；
+  手动重置两阶段：列清单 → 确认（样例/自定义配置），以及列出清单后与
+        新申请、回执放行/拒绝交错时的过期保护与台账保留；
   接口负例：非法参数 400、重复处理回执 409、未知回执 404。
 任何核对项失败则进程退出码为 1。
 """
@@ -99,6 +101,16 @@ class Client:
                     return order
             time.sleep(0.2)
         raise RuntimeError(f"等待订单 {oid} 终态超时，最后状态：{last}")
+
+    def prepare_reset(self, zones=None):
+        status, payload = self._request(
+            "POST", "/api/resets", {"zones": zones} if zones else {})
+        if status != 200 or not payload.get("ok"):
+            raise RuntimeError(f"列出重置清单失败：{status} {payload}")
+        return payload["plan"], payload.get("state")
+
+    def confirm_reset(self, plan_id: str):
+        return self._request("POST", f"/api/resets/{plan_id}/confirm", {})
 
 
 def free(snap: dict, zone_idx: int) -> dict:
@@ -288,6 +300,162 @@ def run_after_receipt_contrast(cli: Client, report: Report) -> None:
                  "; ".join(f"{e['action']}" for e in evs))
 
 
+def run_manual_reset_flow(cli: Client, report: Report) -> None:
+    """演练页两处手动重置：列出清单 → 确认，以及确认期间的交错保护。"""
+    print("\n========== 手动重置：列出清单 → 确认 ==========")
+    snap = cli.reset()
+    o_wait = cli.submit(O1)                       # 待回执并占资源
+    o_admit = cli.submit({"cores": 1, "hugepages": 0, "vf": False,
+                          "policy": "reserve_first"})   # 已准入
+    o_fail = cli.submit({"cores": 3, "hugepages": 0, "vf": False,
+                         "policy": "reserve_first"})    # 未占资源的失败单
+    check_ids = (o_wait["id"], o_admit["id"], o_fail["id"])
+    before_prep = cli.state()
+
+    print("-- 第 1 步：恢复样例配置，列出将被清空的订单（不立即重置） --")
+    plan, _ = cli.prepare_reset()
+    print(f"   清单 {plan['plan_id']}：待回执 {[o['id'] for o in plan['waiting_orders']]}，"
+          f"已准入 {[o['id'] for o in plan['admitted_orders']]}，"
+          f"其他已办结 {plan['terminal_other_count']}")
+    report.check("清单列出待回执单 O1 与已准入单",
+                 [o["id"] for o in plan["waiting_orders"]] == [o_wait["id"]]
+                 and [o["id"] for o in plan["admitted_orders"]] == [o_admit["id"]],
+                 f"waiting={[o['id'] for o in plan['waiting_orders']]} "
+                 f"admitted={[o['id'] for o in plan['admitted_orders']]}")
+    report.check("清单标明目标样例配置 NUMA0=2核/2页/1VF",
+                 [z["cores"] for z in plan["target_config"]] == [2, 2]
+                 and (plan["target_config"][0]["hugepages"],
+                      plan["target_config"][0]["vf"]) == (2, 1))
+    report.check("清单还列出失败单数量（会一并清空）",
+                 plan["terminal_other_count"] == 1,
+                 str(plan["terminal_other_count"]))
+
+    after_prep = cli.state()
+    report.check("列出清单本身不删除任何订单/回执/库存/台账",
+                 after_prep["orders"] == before_prep["orders"]
+                 and after_prep["receipts"] == before_prep["receipts"]
+                 and after_prep["zones"] == before_prep["zones"]
+                 and after_prep["reset_count"] == before_prep["reset_count"]
+                 and len(after_prep["ledger"]) == len(before_prep["ledger"]),
+                 f"orders={len(after_prep['orders'])} reset_count={after_prep['reset_count']}")
+
+    print("-- 列出清单后，另一窗口照常提交新申请（占资源） --")
+    o_new = cli.submit({"cores": 1, "hugepages": 0, "vf": False,
+                        "policy": "reserve_first"})
+    report.check("列出清单后新申请照常被办结（已准入）",
+                 o_new["status"] == "admitted", o_new["status"])
+    before_confirm = cli.state()
+    status, payload = cli.confirm_reset(plan["plan_id"])
+    print(f"   确认旧清单 -> http={status} {payload.get('error')}")
+    report.check("确认旧清单返回 409（新单占用资源，清单过期）", status == 409,
+                 f"http={status}")
+    report.check("过期确认后订单/库存/台账原样保留",
+                 len(payload["state"]["orders"]) == len(before_confirm["orders"])
+                 and payload["state"]["reset_count"] == before_confirm["reset_count"]
+                 and payload["state"]["zones"] == before_confirm["zones"]
+                 and len(payload["state"]["ledger"]) == len(before_confirm["ledger"]))
+    fresh = payload.get("plan") or {}
+    report.check("409 响应带回按最新状态重列的清单（含新单）",
+                 fresh.get("plan_id") != plan["plan_id"]
+                 and o_new["id"] in [o["id"] for o in fresh.get("admitted_orders", [])],
+                 f"new_plan={fresh.get('plan_id')}")
+
+    print("-- 值班员对新清单再确认：按选定样例配置重置 --")
+    status, payload = cli.confirm_reset(fresh["plan_id"])
+    report.check("确认新清单成功并清空订单/回执",
+                 status == 200 and payload["state"]["orders"] == []
+                 and payload["state"]["receipts"] == [],
+                 f"http={status}")
+    report.check("重置后库存为样例 NUMA0=2/2/1、NUMA1=2/0/0",
+                 free(payload["state"], 0) == {"cores": 2, "hp": 2, "vf": 1}
+                 and free(payload["state"], 1) == {"cores": 2, "hp": 0, "vf": 0})
+    report.check("台账中记录“值班员确认后重置”",
+                 payload["state"]["ledger"][-1]["action"] == "node_reset"
+                 and "值班员确认" in payload["state"]["ledger"][-1]["detail"])
+
+    print("-- 自定义配置同样两阶段：列出目标 → 确认 --")
+    custom = [{"cores": 4, "hugepages": 8, "vf": 1}, {"cores": 4, "hugepages": 0, "vf": 0}]
+    plan2, _ = cli.prepare_reset(custom)
+    report.check("自定义配置清单展示目标配置而非当前配置",
+                 plan2["target_config"][0]["hugepages"] == 8
+                 and plan2["target_config"][1]["cores"] == 4)
+    status, payload = cli.confirm_reset(plan2["plan_id"])
+    report.check("确认后按自定义配置重置",
+                 status == 200 and payload["state"]["config"][0]["hugepages"] == 8
+                 and payload["state"]["config"][1]["vf"] == 0, f"http={status}")
+
+
+def run_manual_reset_interleavings(cli: Client, report: Report) -> None:
+    """列出清单后另一窗口处理回执 / 切新一轮时的保护。"""
+    print("\n========== 手动重置与回执放行/拒绝、新一轮的交错 ==========")
+    cli.reset()
+    o1 = cli.submit(O1)                            # 待回执
+    plan, _ = cli.prepare_reset()
+    print("-- 列出清单后，另一窗口放行 O1 回执（待回执 → 已准入） --")
+    status, payload = cli.resolve(o1["receipt_id"], "release")
+    report.check("回执放行在清单列出后照常生效", status == 200
+                 and payload["order"]["status"] == "admitted", f"http={status}")
+    before = cli.state()
+    status, payload = cli.confirm_reset(plan["plan_id"])
+    report.check("确认旧清单返回 409（待回执单已转已准入）", status == 409, f"http={status}")
+    report.check("订单/回执/库存/台账均保留（含 O1 持有的 VF 与准入记录）",
+                 len(payload["state"]["orders"]) == len(before["orders"])
+                 and payload["state"]["zones"] == before["zones"]
+                 and len(payload["state"]["ledger"]) == len(before["ledger"]))
+    fresh = payload["plan"]
+    report.check("新清单把 O1 列为已准入、待回执列表为空",
+                 [o["id"] for o in fresh["admitted_orders"]] == [o1["id"]]
+                 and fresh["waiting_orders"] == [])
+    status, payload = cli.confirm_reset(fresh["plan_id"])
+    report.check("再次确认后重置生效", status == 200 and payload["state"]["orders"] == [])
+
+    print("-- 列出清单后，另一窗口拒绝回执（资源归还、订单终态变化） --")
+    cli.reset()
+    o2 = cli.submit(O1)
+    plan, _ = cli.prepare_reset()
+    status, payload = cli.resolve(o2["receipt_id"], "reject")
+    report.check("回执拒绝照常生效并归还资源",
+                 status == 200 and payload["order"]["status"] == "receipt_rejected"
+                 and free(payload["state"], 0) == {"cores": 2, "hp": 2, "vf": 1})
+    before = cli.state()
+    status, payload = cli.confirm_reset(plan["plan_id"])
+    report.check("确认旧清单返回 409（回执状态已变化），台账保留",
+                 status == 409
+                 and len(payload["state"]["ledger"]) == len(before["ledger"]))
+
+    print("-- 仅多出未占资源的失败单：原确认仍有效 --")
+    cli.reset()
+    plan, _ = cli.prepare_reset()
+    failed = cli.submit({"cores": 3, "hugepages": 0, "vf": False,
+                         "policy": "reserve_first"})
+    report.check("新增申请因容量直接失败（未占资源）", failed["status"] == "failed")
+    status, payload = cli.confirm_reset(plan["plan_id"])
+    report.check("原清单确认成功（未因失败单作废）", status == 200, f"http={status}")
+    report.check("确认结果标注新增失败单已随重置清空",
+                 payload.get("failed_orders_added") == [failed["id"]],
+                 str(payload.get("failed_orders_added")))
+
+    print("-- 切到新一轮（容量与单号相同）：旧确认必须作废 --")
+    cli.reset()
+    cli.submit(O1)
+    plan, _ = cli.prepare_reset()
+    cli.reset()                                    # 另一窗口跑自动演练 / 立即重置
+    o_same = cli.submit(O1)                        # 同样内容、同样单号 O1
+    before = cli.state()
+    status, payload = cli.confirm_reset(plan["plan_id"])
+    print(f"   确认旧轮清单 -> http={status} {payload.get('error')}")
+    report.check("新一轮即使容量/单号相同，旧清单确认返回 409", status == 409,
+                 f"http={status}")
+    report.check("新一轮提交的 O1 与台账保留，未被旧确认清掉",
+                 len(payload["state"]["orders"]) == len(before["orders"])
+                 and payload["state"]["orders"][0]["id"] == o_same["id"]
+                 and len(payload["state"]["ledger"]) == len(before["ledger"]))
+    report.check("409 提示指出已切换到新一轮",
+                 "新一轮" in (payload.get("error") or ""))
+    status, payload = cli.confirm_reset(payload["plan"]["plan_id"])
+    report.check("按新清单确认后重置生效", status == 200 and payload["state"]["orders"] == [])
+
+
 def run_api_negatives(cli: Client, report: Report) -> None:
     print("\n========== 接口负例 ==========")
     cli.reset()
@@ -300,6 +468,11 @@ def run_api_negatives(cli: Client, report: Report) -> None:
     report.check("非法策略返回 400", status == 400, f"http={status}")
     status, _ = cli._request("POST", "/api/receipts/NOPE/release", {})
     report.check("未知回执返回 404", status == 404, f"http={status}")
+    status, payload = cli._request("POST", "/api/resets", {"zones": [{"cores": -1}]})
+    report.check("非法自定义配置不生成重置清单、返回 400", status == 400,
+                 f"http={status} {payload.get('error')}")
+    status, payload = cli._request("POST", "/api/resets/P999/confirm", {})
+    report.check("未知重置清单确认返回 404", status == 404, f"http={status}")
     status, health = cli._request("GET", "/api/health")
     report.check("健康检查 200 且 ok=true", status == 200 and health.get("ok") is True,
                  f"http={status}")
@@ -320,6 +493,8 @@ def main() -> int:
         run_script_branch(cli, report, "reject")
         run_zone_shortage(cli, report)
         run_after_receipt_contrast(cli, report)
+        run_manual_reset_flow(cli, report)
+        run_manual_reset_interleavings(cli, report)
     except Exception as exc:  # 连接失败等
         print(f"\n[FATAL] 演练脚本无法继续：{type(exc).__name__}: {exc}")
         print("请先启动服务：python3 -m app.server  或  docker compose up --build")

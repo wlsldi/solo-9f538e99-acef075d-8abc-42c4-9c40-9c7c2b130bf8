@@ -80,6 +80,11 @@ MAX_VF_PER_ZONE = 64
 MAX_ORDER_CORES = 64
 MAX_ORDER_HP = 1024
 
+# 手动重置的“列出清单 → 确认”两阶段协议：同时最多保留这么多未确认清单。
+MAX_PENDING_RESETS = 64
+# 内部哨兵：区分“没有携带回退配置”和“显式携带 zones=null（样例配置）”。
+_NO_FALLBACK = object()
+
 
 class EngineError(Exception):
     """引擎基础异常。"""
@@ -95,6 +100,14 @@ class NotFoundError(EngineError):
 
 class ConflictError(EngineError):
     """当前状态不允许该操作，例如对已处理的回执再次放行（HTTP 409）。"""
+
+
+class ResetPlanStale(ConflictError):
+    """重置清单已过期：列出清单后状态发生了变化，需按新清单重新确认（HTTP 409）。"""
+
+    def __init__(self, message: str, plan: dict):
+        super().__init__(message)
+        self.plan = plan
 
 
 def _now() -> str:
@@ -140,49 +153,249 @@ class NumaDrillEngine:
 
     def __init__(self, config=None):
         self._lock = threading.RLock()
+        self._pending_resets: dict[str, dict] = {}
+        self._pending_seq = 0
         self.reset(config)
 
     # ------------------------------------------------------------------ 重置
     def reset(self, config=None) -> None:
         """清空所有订单/回执/台账，按给定配置（默认样例）重建节点。"""
         with self._lock:
-            zones_cfg = normalize_config(config)
-            self.config = copy.deepcopy(zones_cfg)
-            self.zones: list[dict] = []
-            self.owners: dict[str, str | None] = {}
-            for zcfg in zones_cfg:
-                idx = zcfg["index"]
-                zone = {
-                    "index": idx,
-                    "name": f"NUMA{idx}",
-                    "cores_total": zcfg["cores"],
-                    "hp_total": zcfg["hugepages"],
-                    "vf_total": zcfg["vf"],
-                    "core_ids": [f"numa{idx}-core{c}" for c in range(zcfg["cores"])],
-                    "hp_ids": [f"numa{idx}-hp{p}" for p in range(zcfg["hugepages"])],
-                    "vf_ids": [f"numa{idx}-vf{v}" for v in range(zcfg["vf"])],
-                }
-                self.zones.append(zone)
-                for rid in zone["core_ids"] + zone["hp_ids"] + zone["vf_ids"]:
-                    self.owners[rid] = None
+            self._rebuild_node("reset", "手动重置", config)
 
-            self.orders: dict[str, dict] = {}
-            self.receipts: dict[str, dict] = {}
-            self.ledger: list[dict] = []
-            self._order_seq = 0
-            self._receipt_seq = 0
-            self._event_seq = 0
-            self.reset_count = getattr(self, "reset_count", 0) + 1
+    def _rebuild_node(self, action: str, source: str, config=None) -> None:
+        """持锁重建节点；action/source 只影响台账里重置事件的措辞。
 
-            totals = "；".join(
-                f"NUMA{z['index']}：{z['cores_total']}核/{z['hp_total']}大页/{z['vf_total']}VF"
-                for z in self.zones
+        调用方：reset()（自动化/命令行，立即生效）、confirm_reset()（值班确认后生效）。
+        """
+        zones_cfg = normalize_config(config)
+        self.config = copy.deepcopy(zones_cfg)
+        self.zones: list[dict] = []
+        self.owners: dict[str, str | None] = {}
+        for zcfg in zones_cfg:
+            idx = zcfg["index"]
+            zone = {
+                "index": idx,
+                "name": f"NUMA{idx}",
+                "cores_total": zcfg["cores"],
+                "hp_total": zcfg["hugepages"],
+                "vf_total": zcfg["vf"],
+                "core_ids": [f"numa{idx}-core{c}" for c in range(zcfg["cores"])],
+                "hp_ids": [f"numa{idx}-hp{p}" for p in range(zcfg["hugepages"])],
+                "vf_ids": [f"numa{idx}-vf{v}" for v in range(zcfg["vf"])],
+            }
+            self.zones.append(zone)
+            for rid in zone["core_ids"] + zone["hp_ids"] + zone["vf_ids"]:
+                self.owners[rid] = None
+
+        self.orders: dict[str, dict] = {}
+        self.receipts: dict[str, dict] = {}
+        self.ledger: list[dict] = []
+        self._order_seq = 0
+        self._receipt_seq = 0
+        self._event_seq = 0
+        self.reset_count = getattr(self, "reset_count", 0) + 1
+
+        totals = "；".join(
+            f"NUMA{z['index']}：{z['cores_total']}核/{z['hp_total']}大页/{z['vf_total']}VF"
+            for z in self.zones
+        )
+        self._event(
+            order_id=None, kind="system", resource_id=None, zone=None,
+            action=action,
+            detail=f"节点已重置（第 {self.reset_count} 次，{source}），样例库存：{totals}",
+        )
+
+    # ----------------------------------------------------- 手动重置：两阶段
+    # 演练页两处手动重置（恢复样例 / 应用自定义配置）不允许“点一下立刻清空”：
+    # prepare_reset() 先列出目标配置与将被清掉的待回执单、已准入单；值班员确认后
+    # confirm_reset() 才真正重建节点。列清单与确认之间不持有锁，其他窗口照常提交
+    # 申请、处理回执；确认时若状态已越过清单（新一轮、新单占资源、待回执转准入等），
+    # 就拒绝确认并返回按最新状态重新列出的清单，节点订单/回执/库存/台账原样保留。
+    @staticmethod
+    def _order_fingerprint(order: dict) -> tuple:
+        return (
+            order["status"],
+            order["zone"],
+            order["receipt_id"],
+            tuple(sorted(
+                (r["kind"], r["id"], r["zone"], r["phase"]) for r in order["resources"]
+            )),
+        )
+
+    @staticmethod
+    def _receipt_fingerprint(receipt: dict) -> tuple:
+        return (receipt["status"], receipt["order_id"], tuple(receipt["vf_ids"]))
+
+    def _reset_order_entry(self, order: dict) -> dict:
+        receipt = self.receipts.get(order["receipt_id"]) if order["receipt_id"] else None
+        return {
+            "id": order["id"],
+            "status": order["status"],
+            "status_text": order["status_text"],
+            "zone": order["zone"],
+            "demand": dict(order["demand"]),
+            "receipt_id": order["receipt_id"],
+            "receipt_status": receipt["status"] if receipt else None,
+            "receipt_status_text": RECEIPT_TEXT[receipt["status"]] if receipt else None,
+            "resources": [
+                {"id": r["id"], "kind_text": r["kind_text"],
+                 "phase": r["phase"], "zone": r["zone"]}
+                for r in order["resources"]
+            ],
+        }
+
+    def _plan_view(self, plan: dict) -> dict:
+        """返回给值班员的清单视图（深拷贝，调用方随后改动计划不会影响它）。"""
+        return copy.deepcopy(plan["view"])
+
+    def _create_reset_plan(self, target_config: list[dict]) -> dict:
+        """持锁：按当前节点状态登记一份待确认的重置清单。
+
+        清单记录当时的订单/回执指纹与 reset_count，用于确认时判断“是否已越过清单”。
+        """
+        self._pending_seq += 1
+        plan_id = f"P{self._pending_seq}"
+        created_at = _now()
+        orders = {oid: self._order_fingerprint(o) for oid, o in self.orders.items()}
+        receipts = {rid: self._receipt_fingerprint(r) for rid, r in self.receipts.items()}
+        waiting = [self._reset_order_entry(o) for o in self.orders.values()
+                   if o["status"] == STATUS_WAITING]
+        admitted = [self._reset_order_entry(o) for o in self.orders.values()
+                    if o["status"] == STATUS_ADMITTED]
+        other_terminal = sum(
+            1 for o in self.orders.values()
+            if o["status"] in TERMINAL_STATUSES and o["status"] != STATUS_ADMITTED
+        )
+        plan = {
+            "plan_id": plan_id,
+            "created_at": created_at,
+            "target_config": copy.deepcopy(target_config),
+            "reset_count": self.reset_count,
+            "node_config": copy.deepcopy(self.config),
+            "orders": orders,
+            "receipts": receipts,
+            "view": {
+                "plan_id": plan_id,
+                "created_at": created_at,
+                "target_config": copy.deepcopy(target_config),
+                "reset_count": self.reset_count,
+                "waiting_orders": waiting,
+                "admitted_orders": admitted,
+                "terminal_other_count": other_terminal,
+                "total_orders_cleared": len(orders),
+                "receipt_count_cleared": len(receipts),
+                "note": ("确认前不会删除任何订单/回执/库存/台账；列出清单后其他窗口仍可提交"
+                         "申请、处理回执。确认时若状态已变化，会先刷新清单并再次请求确认。"),
+            },
+        }
+        self._pending_resets[plan_id] = plan
+        # 上限保护：只淘汰最旧的未确认清单，不影响当前计划。
+        while len(self._pending_resets) > MAX_PENDING_RESETS:
+            oldest = next(iter(self._pending_resets))
+            del self._pending_resets[oldest]
+        return plan
+
+    def _assess_reset_plan(self, plan: dict) -> tuple[bool, list[str], list[str]]:
+        """持锁：判断清单是否仍然有效。
+
+        返回 (是否必须刷新清单, 变化原因, 新增的无占用失败单号)。
+        - 新一轮（reset_count 变化）、节点配置变化、清单内订单/回执状态变化、
+          或新单占用资源（待回执/已准入/回执被拒等非失败单），都视为必须刷新；
+        - 只多出「未占资源且已失败」的新单，不算越过清单，可按原确认继续重置。
+        """
+        reasons: list[str] = []
+        hard = False
+        if self.reset_count != plan["reset_count"]:
+            hard = True
+            reasons.append(
+                f"节点已切换到新一轮（清单基于第 {plan['reset_count']} 次重置，"
+                f"当前为第 {self.reset_count} 次）"
             )
-            self._event(
-                order_id=None, kind="system", resource_id=None, zone=None,
-                action="node_reset",
-                detail=f"节点已重置（第 {self.reset_count} 次），样例库存：{totals}",
-            )
+        if self.config != plan["node_config"]:
+            hard = True
+            reasons.append("当前节点配置已与列出清单时不同")
+
+        changed_orders = []
+        for oid, fingerprint in plan["orders"].items():
+            current = self.orders.get(oid)
+            if current is None or self._order_fingerprint(current) != fingerprint:
+                changed_orders.append(oid)
+        if changed_orders:
+            hard = True
+            reasons.append("清单内订单状态已变化：" + "、".join(sorted(changed_orders)))
+
+        changed_receipts = []
+        for rid, fingerprint in plan["receipts"].items():
+            current = self.receipts.get(rid)
+            if current is None or self._receipt_fingerprint(current) != fingerprint:
+                changed_receipts.append(rid)
+        if changed_receipts:
+            hard = True
+            reasons.append("清单内回执状态已变化：" + "、".join(sorted(changed_receipts)))
+
+        new_order_ids = [oid for oid in self.orders if oid not in plan["orders"]]
+        new_holding = []
+        new_failed_only = []
+        for oid in new_order_ids:
+            order = self.orders[oid]
+            if order["status"] == STATUS_FAILED and not order["resources"]:
+                new_failed_only.append(oid)
+            else:
+                new_holding.append(oid)
+        if new_holding:
+            hard = True
+            reasons.append("列出清单后新增了占用资源的申请：" + "、".join(new_holding))
+        return hard, reasons, new_failed_only
+
+    def prepare_reset(self, config=None) -> dict:
+        """登记一份“待确认”的重置清单并返回给值班员（不改变任何订单/回执/库存）。
+
+        config 为 None 表示样例配置；入参非法抛 ValidationError，不会创建清单。
+        """
+        with self._lock:
+            target = normalize_config(config)
+            plan = self._create_reset_plan(target)
+            return self._plan_view(plan)
+
+    def confirm_reset(self, plan_id: str) -> tuple[dict, dict, list[str]]:
+        """确认一份重置清单，返回 (重置后快照, 本次生效的清单, 期间新增的无占用失败单)。
+
+        清单已越过当前状态时抛 ResetPlanStale（携带按最新状态重新列出的清单），
+        不删除任何订单/回执/库存/台账。
+        """
+        with self._lock:
+            plan = self._pending_resets.get(plan_id)
+            if plan is None:
+                raise NotFoundError(f"重置清单不存在或已被取消：{plan_id}")
+            hard, reasons, failed_added = self._assess_reset_plan(plan)
+            if hard:
+                # 旧清单立即作废；按同一目标配置、最新状态重新列出，等待再次确认。
+                self._pending_resets.pop(plan_id, None)
+                fresh = self._create_reset_plan(plan["target_config"])
+                message = (
+                    "重置清单已过期：" + "；".join(reasons) +
+                    f"。订单、回执、库存和台账均未改动；已按最新状态重新列出清单 "
+                    f"{fresh['plan_id']}，请值班员核对后再次确认。"
+                )
+                raise ResetPlanStale(message, self._plan_view(fresh))
+
+            # 只移除本次已确认的清单；其他窗口待确认的清单保留。它们会因 reset_count
+            # 变化在确认时被判过期，并以 409 带回按新一轮重列的清单。
+            self._pending_resets.pop(plan_id, None)
+            self._rebuild_node("node_reset", "值班员确认后重置", plan["target_config"])
+            note = ""
+            if failed_added:
+                note = ("列出清单后新增了未占用资源的失败单：" +
+                        "、".join(failed_added) + "，已随本次重置一并清空。")
+            return self.snapshot(), self._plan_view(plan), failed_added
+
+    def cancel_reset(self, plan_id: str) -> None:
+        """取消一份待确认的重置清单；不改变节点状态。"""
+        with self._lock:
+            if plan_id not in self._pending_resets:
+                raise NotFoundError(f"重置清单不存在或已被取消：{plan_id}")
+            del self._pending_resets[plan_id]
 
     # ------------------------------------------------------------- 台账事件
     def _event(self, order_id, kind, resource_id, zone, action, detail="", **extra):
